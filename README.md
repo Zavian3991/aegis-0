@@ -46,6 +46,7 @@ Aegis-0 separates untrusted intelligence (`PD-AI`), raw I/O (`PD-IO`), sparse ev
   - `src/json.rs`: minimal dependency-free JSON parser/serializer.
   - `src/lib.rs`: `McpFirewall`, declarative JSON policy loader (`McpProxyConfig::from_json_str` with `ToolRule`), fail-closed unknown-tool and missing-cost checks (`UNKNOWN_TOOL_DENIED`, `MISSING_SPEND_COST`), named budget attribution on `EXCEEDS_SPEND_CAP`, ontology-backed cross-call taint/exfiltration blocking (`TAINTED_BY` -> `TAINTED_EGRESS_BLOCKED`), and return-path filtering (blocks `sampling/createMessage`, attributes `elicitation/create` / `notifications/message` with `[upstream:<server_name>] `).
   - `src/main.rs`: `aegis-mcp` binary wrapping any upstream stdio MCP server (`-- <cmd> [args...]`), with `--policy <path>`, `--server-name`, `--budget-name`, `--fail-closed`, `--demo-upstream`, and live `--control-udp <addr>` (`INCIDENT ON/OFF`, `TAINT CLEAR/SET`, `EPOCH`, `BUDGET <cents>`).
+  - `src/bin/aegis_studio.rs`: `aegis-studio` local zero-dependency web Control Plane & Attack Playground (`http://127.0.0.1:8787`) visualizing the live `WorldGraph`, `epoch`, taint/incident locks, and decision audit log.
 - **[`crates/aegis-linux-shm/`](crates/aegis-linux-shm/)** — Zero-dependency 64-bit Linux multi-process runtime over `/dev/shm/` (`mmap(MAP_SHARED)` + `SCHED_FIFO` + `mlockall`) with adversarial integration tests (`sigstop`, `cbf`, `burst`, `corrupt`, `sigkill`, `bench`, `pipeline`, `trade-paper`).
 - **[`docs/aegis-0-spec.md`](docs/aegis-0-spec.md)** — Active architecture specification and verified milestone log.
 
@@ -63,10 +64,16 @@ Run the `aegis-ontology` world-graph & cartridge tests (4 unit tests):
 cargo test --manifest-path crates/aegis-ontology/Cargo.toml
 ```
 
-Run the `aegis-bridge` (`aegis-mcp`) proxy tests (6 unit + 2 end-to-end integration tests):
+Run the `aegis-bridge` (`aegis-mcp` + `aegis-studio`) tests (6 unit + 3 end-to-end integration tests):
 
 ```bash
 cargo test --manifest-path crates/aegis-bridge/Cargo.toml
+```
+
+Launch **`aegis-studio`** (live local Control Plane & Attack Playground at `http://127.0.0.1:8787`):
+
+```bash
+cargo run --manifest-path crates/aegis-bridge/Cargo.toml --bin aegis-studio
 ```
 
 Try the interactive `aegis-mcp` demo proxy wrapping its built-in mock upstream server:

@@ -7,6 +7,10 @@ edition = "2021"
 name = "aegis-mcp"
 path = "src/main.rs"
 
+[[bin]]
+name = "aegis-studio"
+path = "src/bin/aegis_studio.rs"
+
 [dependencies]
 aegis-core = { path = "../aegis-core" }
 aegis-ontology = { path = "../aegis-ontology" }
