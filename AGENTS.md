@@ -3,6 +3,7 @@
 ## Workspace Layout
 - `crates/aegis-core/`: Standalone `#![no_std]` deterministic safety kernel. Must remain zero-dependency (no external crates) and integer-only inside safety policies (`cbf.rs`, `reflex.rs`, `trading.rs`).
 - `crates/aegis-ontology/`: Semantic world-graph runtime (`WorldGraph`, `EnvelopeCompiler`, `OntologyRuntime`) and reference Domain Cartridges (`RoboticsZoneCartridge`, `AgentBlastCartridge`, `PortfolioRiskCartridge`). Depends only on `aegis-core`.
+- `crates/aegis-bridge/`: Zero-external-dependency **`aegis-mcp`** JSON-RPC 2.0 stdio blast-radius proxy wrapping upstream MCP servers via `AgentBlastCartridge`. Depends only on `aegis-core` and `aegis-ontology`.
 - `crates/aegis-linux-shm/`: Dependency-free 64-bit Linux multi-process runtime over `/dev/shm/` (`mmap(MAP_SHARED)`, `SCHED_FIFO`, `mlockall`) and adversarial integration tests (`sigstop`, `cbf`, `burst`, `corrupt`, `sigkill`, `bench`, `pipeline`, `trade-paper`).
 - `docs/aegis-0-spec.md`: Active architecture specification and verified milestone log.
 
@@ -17,5 +18,6 @@ Run after every code change and confirm **0 compiler warnings**:
 ```bash
 cargo test --manifest-path crates/aegis-core/Cargo.toml
 cargo test --manifest-path crates/aegis-ontology/Cargo.toml
+cargo test --manifest-path crates/aegis-bridge/Cargo.toml
 cargo test --manifest-path crates/aegis-linux-shm/Cargo.toml
 ```

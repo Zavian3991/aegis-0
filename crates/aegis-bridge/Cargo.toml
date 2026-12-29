@@ -1,0 +1,12 @@
+[package]
+name = "aegis-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "aegis-mcp"
+path = "src/main.rs"
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+aegis-ontology = { path = "../aegis-ontology" }

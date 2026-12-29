@@ -42,6 +42,10 @@ Aegis-0 separates untrusted intelligence (`PD-AI`), raw I/O (`PD-IO`), sparse ev
 - **[`crates/aegis-ontology/`](crates/aegis-ontology/)** — Zero-dependency semantic world graph & reusable Domain Cartridge runtime built on `aegis-core`:
   - `lib.rs`: typed `Object`, `Link`, `PropValue`, versioned `WorldGraph` (auto-bumping `epoch` + multi-hop `bfs_reachable`), `EnvelopeCompiler` trait, `ActionProposal`, `AuditEntry`, and `OntologyRuntime`.
   - `cartridges.rs`: three reference cartridges — `RoboticsZoneCartridge` (tightens `CbfState` speed/margin envelopes when a `Human` enters an occupied or adjacent `Zone`), `AgentBlastCartridge` (spend caps, blast-radius limits, and transitive `Service -> DEPENDS_ON -> ProdDB` incident locks), and `PortfolioRiskCartridge` (asset-agnostic `Account`/`Venue`/`Instrument`/`Counterparty` concentration risk and epoch fencing).
+- **[`crates/aegis-bridge/`](crates/aegis-bridge/)** — Zero-dependency drop-in **`aegis-mcp`** JSON-RPC 2.0 stdio security proxy backed by `aegis-ontology` (`AgentBlastCartridge`) and `aegis-core`:
+  - `src/json.rs`: minimal dependency-free JSON parser/serializer.
+  - `src/lib.rs`: `McpFirewall`, `classify_tool`, spend/blast-radius/incident/epoch enforcement, and MCP `isError` block responses.
+  - `src/main.rs`: `aegis-mcp` binary wrapping any upstream stdio MCP server (`-- <cmd> [args...]`), with `--demo-upstream` and live `--control-udp <addr>` (`INCIDENT ON/OFF`, `EPOCH`, `BUDGET <cents>`).
 - **[`crates/aegis-linux-shm/`](crates/aegis-linux-shm/)** — Zero-dependency 64-bit Linux multi-process runtime over `/dev/shm/` (`mmap(MAP_SHARED)` + `SCHED_FIFO` + `mlockall`) with adversarial integration tests (`sigstop`, `cbf`, `burst`, `corrupt`, `sigkill`, `bench`, `pipeline`, `trade-paper`).
 - **[`docs/aegis-0-spec.md`](docs/aegis-0-spec.md)** — Active architecture specification and verified milestone log.
 
@@ -57,6 +61,18 @@ Run the `aegis-ontology` world-graph & cartridge tests (4 unit tests):
 
 ```bash
 cargo test --manifest-path crates/aegis-ontology/Cargo.toml
+```
+
+Run the `aegis-bridge` (`aegis-mcp`) proxy tests (3 unit + 1 end-to-end integration test):
+
+```bash
+cargo test --manifest-path crates/aegis-bridge/Cargo.toml
+```
+
+Try the interactive `aegis-mcp` demo proxy wrapping its built-in mock upstream server:
+
+```bash
+cargo run --manifest-path crates/aegis-bridge/Cargo.toml -- --control-udp 127.0.0.1:9200 -- crates/aegis-bridge/target/debug/aegis-mcp --demo-upstream
 ```
 
 Run the 64-bit Linux multi-process adversarial & pipeline test suite (9 integration tests):
