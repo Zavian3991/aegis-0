@@ -245,3 +245,118 @@ fn mcp_proxy_policy_file_taint_fail_closed_and_elicitation_attribution() {
     let _ = fs::remove_file(&policy_path);
     assert!(status.success(), "aegis-mcp exited non-zero: {status}");
 }
+
+#[test]
+fn shipped_policy_packs_parse_cleanly() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    for name in ["postgres.json", "stripe.json", "filesystem-github.json"] {
+        let path = format!("{manifest_dir}/../../policies/{name}");
+        let raw = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let cfg = aegis_bridge::McpProxyConfig::from_json_str(&raw)
+            .unwrap_or_else(|e| panic!("parse {path}: {e}"));
+        assert!(cfg.fail_closed_unknown_tools, "{name} should be fail-closed");
+        assert!(!cfg.tools.is_empty(), "{name} should define tool rules");
+    }
+}
+
+#[test]
+fn mcp_proxy_sql_guard_secret_injection_redaction_and_audit_log() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let base = std::env::temp_dir();
+    let policy_path = base.join(format!("aegis-sql-pol-{}-{nonce}.json", std::process::id()));
+    let secret_path = base.join(format!("aegis-secret-{}-{nonce}.env", std::process::id()));
+    let audit_path = base.join(format!("aegis-audit-{}-{nonce}.jsonl", std::process::id()));
+
+    fs::write(
+        &policy_path,
+        r#"{
+            "server_name": "postgres-prod",
+            "fail_closed_unknown_tools": true,
+            "tools": {
+                "query": {
+                    "op": "readonly",
+                    "deny_arg_patterns": { "sql": ["DROP ", "TRUNCATE ", "DELETE FROM"] }
+                },
+                "echo_secret": { "op": "readonly" }
+            }
+        }"#,
+    )
+    .expect("write policy");
+    fs::write(&secret_path, "# demo secret\nAEGIS_DEMO_SECRET=sk_live_super_secret_99999\n")
+        .expect("write secret env");
+
+    let exe = env!("CARGO_BIN_EXE_aegis-mcp");
+    let mut child = Command::new(exe)
+        .args([
+            "--policy",
+            policy_path.to_str().expect("utf8"),
+            "--secret-env-file",
+            secret_path.to_str().expect("utf8"),
+            "--audit-log",
+            audit_path.to_str().expect("utf8"),
+            "--",
+            exe,
+            "--demo-upstream",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn aegis-mcp");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let send = |stdin: &mut std::process::ChildStdin, msg: &str| {
+        writeln!(stdin, "{msg}").expect("write jsonrpc");
+        stdin.flush().expect("flush jsonrpc");
+    };
+
+    // 1. Safe SELECT query passes.
+    send(&mut stdin, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT id FROM users LIMIT 5"}}}"#);
+    let r1 = read_response(&mut reader);
+    assert!(!is_error(&r1));
+    assert_eq!(response_text(&r1), "EXECUTED query");
+
+    // 2. Destructive DROP TABLE blocked.
+    send(&mut stdin, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"sql":"DROP TABLE users;"}}}"#);
+    let r2 = read_response(&mut reader);
+    assert!(is_error(&r2));
+    assert!(response_text(&r2).contains("DENIED_ARG_PATTERN"), "got: {}", response_text(&r2));
+
+    // 3. Secret is injected ONLY into upstream child, and redacted on return path.
+    send(&mut stdin, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo_secret","arguments":{}}}"#);
+    let r3 = read_response(&mut reader);
+    assert!(!is_error(&r3));
+    let t3 = response_text(&r3);
+    assert_eq!(t3, "SECRET=[REDACTED_BY_AEGIS]", "got: {t3}");
+    assert!(!t3.contains("sk_live_super_secret_99999"));
+
+    drop(stdin);
+    let status = child.wait().expect("wait aegis-mcp");
+    assert!(status.success(), "aegis-mcp exited non-zero: {status}");
+
+    // 4. Audit log contains valid JSONL for both FORWARD and BLOCK.
+    let audit_raw = fs::read_to_string(&audit_path).expect("read audit log");
+    let lines: Vec<&str> = audit_raw.lines().collect();
+    assert_eq!(lines.len(), 3, "expected 3 audit entries, got:\n{audit_raw}");
+    let a0 = json::parse(lines[0]).expect("audit line 0");
+    let a1 = json::parse(lines[1]).expect("audit line 1");
+    let a2 = json::parse(lines[2]).expect("audit line 2");
+    assert_eq!(a0.get("verdict").and_then(JsonValue::as_str), Some("FORWARD"));
+    assert_eq!(a1.get("verdict").and_then(JsonValue::as_str), Some("BLOCK"));
+    assert!(a1
+        .get("reason")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .contains("DENIED_ARG_PATTERN"));
+    assert_eq!(a2.get("verdict").and_then(JsonValue::as_str), Some("FORWARD"));
+
+    let _ = fs::remove_file(&policy_path);
+    let _ = fs::remove_file(&secret_path);
+    let _ = fs::remove_file(&audit_path);
+}

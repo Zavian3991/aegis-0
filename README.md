@@ -44,9 +44,10 @@ Aegis-0 separates untrusted intelligence (`PD-AI`), raw I/O (`PD-IO`), sparse ev
   - `cartridges.rs`: three reference cartridges — `RoboticsZoneCartridge` (tightens `CbfState` speed/margin envelopes when a `Human` enters an occupied or adjacent `Zone`), `AgentBlastCartridge` (spend caps, blast-radius limits, and transitive `Service -> DEPENDS_ON -> ProdDB` incident locks), and `PortfolioRiskCartridge` (asset-agnostic `Account`/`Venue`/`Instrument`/`Counterparty` concentration risk and epoch fencing).
 - **[`crates/aegis-bridge/`](crates/aegis-bridge/)** — Zero-dependency drop-in **`aegis-mcp`** JSON-RPC 2.0 stdio security proxy backed by `aegis-ontology` (`AgentBlastCartridge`) and `aegis-core`:
   - `src/json.rs`: minimal dependency-free JSON parser/serializer.
-  - `src/lib.rs`: `McpFirewall`, declarative JSON policy loader (`McpProxyConfig::from_json_str` with `ToolRule`), fail-closed unknown-tool and missing-cost checks (`UNKNOWN_TOOL_DENIED`, `MISSING_SPEND_COST`), named budget attribution on `EXCEEDS_SPEND_CAP`, ontology-backed cross-call taint/exfiltration blocking (`TAINTED_BY` -> `TAINTED_EGRESS_BLOCKED`), and return-path filtering (blocks `sampling/createMessage`, attributes `elicitation/create` / `notifications/message` with `[upstream:<server_name>] `).
-  - `src/main.rs`: `aegis-mcp` binary wrapping any upstream stdio MCP server (`-- <cmd> [args...]`), with `--policy <path>`, `--server-name`, `--budget-name`, `--fail-closed`, `--demo-upstream`, and live `--control-udp <addr>` (`INCIDENT ON/OFF`, `TAINT CLEAR/SET`, `EPOCH`, `BUDGET <cents>`).
+  - `src/lib.rs`: `McpFirewall`, declarative JSON policy loader (`McpProxyConfig::from_json_str` with `ToolRule`), argument-level guards (`deny_arg_patterns`, `allow_arg_prefixes` with `..` blocking, conditional `taint_arg_patterns`), fail-closed unknown-tool and missing-cost checks (`UNKNOWN_TOOL_DENIED`, `MISSING_SPEND_COST`), named budget attribution on `EXCEEDS_SPEND_CAP`, ontology-backed cross-call taint/exfiltration blocking (`TAINTED_BY` -> `TAINTED_EGRESS_BLOCKED`), and return-path filtering (blocks `sampling/createMessage`, attributes `elicitation/create` / `notifications/message`, and scrubs injected secrets with `[REDACTED_BY_AEGIS]`).
+  - `src/main.rs`: `aegis-mcp` binary wrapping any upstream stdio MCP server (`-- <cmd> [args...]`), with `--policy <path>`, `--secret-env-file <path>` (injects secrets only into upstream child + auto-redacts them on return), `--audit-log <path>` (JSONL), `--server-name`, `--budget-name`, `--fail-closed`, `--demo-upstream`, and live `--control-udp <addr>` (`INCIDENT ON/OFF`, `TAINT CLEAR/SET`, `EPOCH`, `BUDGET <cents>`).
   - `src/bin/aegis_studio.rs`: `aegis-studio` local zero-dependency web Control Plane & Attack Playground (`http://127.0.0.1:8787`) visualizing the live `WorldGraph`, `epoch`, taint/incident locks, and decision audit log.
+- **[`policies/`](policies/)** — Ready-to-use fail-closed policy packs for real MCP servers (`postgres.json`, `stripe.json`, `filesystem-github.json`).
 - **[`crates/aegis-linux-shm/`](crates/aegis-linux-shm/)** — Zero-dependency 64-bit Linux multi-process runtime over `/dev/shm/` (`mmap(MAP_SHARED)` + `SCHED_FIFO` + `mlockall`) with adversarial integration tests (`sigstop`, `cbf`, `burst`, `corrupt`, `sigkill`, `bench`, `pipeline`, `trade-paper`).
 - **[`docs/aegis-0-spec.md`](docs/aegis-0-spec.md)** — Active architecture specification and verified milestone log.
 
@@ -64,10 +65,37 @@ Run the `aegis-ontology` world-graph & cartridge tests (4 unit tests):
 cargo test --manifest-path crates/aegis-ontology/Cargo.toml
 ```
 
-Run the `aegis-bridge` (`aegis-mcp` + `aegis-studio`) tests (6 unit + 3 end-to-end integration tests):
+Run the `aegis-bridge` (`aegis-mcp` + `aegis-studio`) tests (9 unit + 5 end-to-end integration tests):
 
 ```bash
 cargo test --manifest-path crates/aegis-bridge/Cargo.toml
+```
+
+Drop **`aegis-mcp`** in front of a real MCP server in Claude Desktop / Cursor (zero secrets in the agent env, JSONL audit log, fail-closed policy pack):
+
+```json
+{
+  "mcpServers": {
+    "postgres-guarded": {
+      "command": "/path/to/aegis-mcp",
+      "args": [
+        "--policy", "/path/to/aegis-0/policies/postgres.json",
+        "--secret-env-file", "/path/to/postgres.env",
+        "--audit-log", "/path/to/postgres-audit.jsonl",
+        "--", "npx", "-y", "@modelcontextprotocol/server-postgres"
+      ]
+    },
+    "stripe-guarded": {
+      "command": "/path/to/aegis-mcp",
+      "args": [
+        "--policy", "/path/to/aegis-0/policies/stripe.json",
+        "--secret-env-file", "/path/to/stripe.env",
+        "--audit-log", "/path/to/stripe-audit.jsonl",
+        "--", "npx", "-y", "@stripe/mcp"
+      ]
+    }
+  }
+}
 ```
 
 Launch **`aegis-studio`** (live local Control Plane & Attack Playground at `http://127.0.0.1:8787`):

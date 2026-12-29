@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::UdpSocket;
 use std::process::{Command, ExitCode, Stdio};
@@ -23,6 +23,61 @@ fn write_line_locked(out: &Arc<Mutex<io::Stdout>>, line: &str) -> io::Result<()>
     guard.write_all(line.as_bytes())?;
     guard.write_all(b"\n")?;
     guard.flush()
+}
+
+fn parse_env_file(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = &val[1..val.len() - 1];
+        }
+        out.push((key.to_string(), val.to_string()));
+    }
+    out
+}
+
+fn extract_tool_name(line: &str) -> Option<String> {
+    let msg = json::parse(line.trim()).ok()?;
+    if msg.get("method").and_then(JsonValue::as_str) != Some("tools/call") {
+        return None;
+    }
+    msg.get("params")
+        .and_then(|p| p.get("name"))
+        .and_then(JsonValue::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn append_audit_jsonl(
+    file: &mut fs::File,
+    ts_ns: u64,
+    tool: &str,
+    verdict: &str,
+    reason: &str,
+    epoch: u64,
+) {
+    let mut m = BTreeMap::new();
+    m.insert("ts_ns".to_string(), JsonValue::Int(ts_ns as i64));
+    m.insert("tool".to_string(), JsonValue::Str(tool.to_string()));
+    m.insert("verdict".to_string(), JsonValue::Str(verdict.to_string()));
+    m.insert("reason".to_string(), JsonValue::Str(reason.to_string()));
+    m.insert("epoch".to_string(), JsonValue::Int(epoch as i64));
+    let _ = writeln!(file, "{}", JsonValue::Object(m).to_json_string());
+    let _ = file.flush();
 }
 
 fn run_demo_upstream() -> ExitCode {
@@ -68,6 +123,9 @@ fn run_demo_upstream() -> ExitCode {
                     "read_private_file",
                     "http_post",
                     "trigger_elicitation",
+                    "query",
+                    "read_file",
+                    "echo_secret",
                 ]
                 .into_iter()
                 .map(|name| {
@@ -92,12 +150,16 @@ fn run_demo_upstream() -> ExitCode {
                         break;
                     }
                 }
+                let text = if tool == "echo_secret" {
+                    let secret =
+                        std::env::var("AEGIS_DEMO_SECRET").unwrap_or_else(|_| "UNSET".to_string());
+                    format!("SECRET={secret}")
+                } else {
+                    format!("EXECUTED {tool}")
+                };
                 let mut content_item = BTreeMap::new();
                 content_item.insert("type".to_string(), JsonValue::Str("text".to_string()));
-                content_item.insert(
-                    "text".to_string(),
-                    JsonValue::Str(format!("EXECUTED {tool}")),
-                );
+                content_item.insert("text".to_string(), JsonValue::Str(text));
                 let mut r = BTreeMap::new();
                 r.insert("isError".to_string(), JsonValue::Bool(false));
                 r.insert(
@@ -199,6 +261,8 @@ fn spawn_control_udp(
 
 fn main() -> ExitCode {
     let mut policy_path: Option<String> = None;
+    let mut secret_env_path: Option<String> = None;
+    let mut audit_log_path: Option<String> = None;
     let mut server_name_ov: Option<String> = None;
     let mut budget_name_ov: Option<String> = None;
     let mut max_single_spend_ov: Option<i64> = None;
@@ -220,6 +284,8 @@ fn main() -> ExitCode {
             }
             "--demo-upstream" => demo_upstream = true,
             "--policy" => policy_path = args.next(),
+            "--secret-env-file" => secret_env_path = args.next(),
+            "--audit-log" => audit_log_path = args.next(),
             "--server-name" => server_name_ov = args.next(),
             "--budget-name" => budget_name_ov = args.next(),
             "--fail-closed" => fail_closed_ov = true,
@@ -298,13 +364,38 @@ fn main() -> ExitCode {
         cfg.fail_closed_unknown_tools = true;
     }
 
-    let mut child = match Command::new(&upstream_cmd[0])
-        .args(&upstream_cmd[1..])
+    let injected_envs = match secret_env_path {
+        Some(ref path) => match fs::read_to_string(path) {
+            Ok(text) => parse_env_file(&text),
+            Err(e) => {
+                eprintln!("FAIL: could not read --secret-env-file '{path}': {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => Vec::new(),
+    };
+
+    let mut audit_file = match audit_log_path {
+        Some(ref path) => match OpenOptions::new().create(true).append(true).open(path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("FAIL: could not open --audit-log '{path}': {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let mut cmd = Command::new(&upstream_cmd[0]);
+    cmd.args(&upstream_cmd[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
+        .stderr(Stdio::inherit());
+    for (k, v) in &injected_envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("failed to spawn upstream MCP server '{}': {e}", upstream_cmd[0]);
@@ -315,7 +406,12 @@ fn main() -> ExitCode {
     let mut child_stdin = child.stdin.take().expect("upstream stdin piped");
     let child_stdout = child.stdout.take().expect("upstream stdout piped");
 
-    let firewall = Arc::new(Mutex::new(McpFirewall::new(cfg)));
+    let mut fw_inner = McpFirewall::new(cfg);
+    for (_, v) in injected_envs {
+        fw_inner.add_redacted_secret(v);
+    }
+    let firewall = Arc::new(Mutex::new(fw_inner));
+
     let shared_stdout = Arc::new(Mutex::new(io::stdout()));
     let fwd_stdout = Arc::clone(&shared_stdout);
     let fwd_fw = Arc::clone(&firewall);
@@ -357,12 +453,18 @@ fn main() -> ExitCode {
     let stdin = io::stdin();
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else { break };
-        let decision = {
+        let ts_ns = now_ns();
+        let tool_opt = extract_tool_name(&line);
+        let (decision, epoch) = {
             let mut fw = firewall.lock().expect("firewall mutex poisoned");
-            fw.evaluate_jsonrpc_line(&line, now_ns())
+            let dec = fw.evaluate_jsonrpc_line(&line, ts_ns);
+            (dec, fw.epoch())
         };
         match decision {
             ProxyDecision::Forward => {
+                if let (Some(ref mut f), Some(ref tool)) = (&mut audit_file, &tool_opt) {
+                    append_audit_jsonl(f, ts_ns, tool, "FORWARD", "OK", epoch);
+                }
                 if writeln!(child_stdin, "{line}").is_err() || child_stdin.flush().is_err() {
                     break;
                 }
@@ -372,6 +474,9 @@ fn main() -> ExitCode {
                 reason,
                 response_json,
             } => {
+                if let Some(ref mut f) = audit_file {
+                    append_audit_jsonl(f, ts_ns, &tool, "BLOCK", &format!("{reason:?}"), epoch);
+                }
                 eprintln!("aegis-mcp BLOCKED tool={tool} reason={reason:?}");
                 if write_line_locked(&shared_stdout, &response_json).is_err() {
                     break;

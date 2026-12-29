@@ -27,6 +27,35 @@ const ID_INCIDENT: ObjectId = ObjectId(4);
 const ID_SENSITIVE_DATA: ObjectId = ObjectId(5);
 const ID_AGENT: ObjectId = ObjectId(100);
 
+const REDACTED_MARKER: &str = "[REDACTED_BY_AEGIS]";
+
+fn parse_string_map(v: &JsonValue, field: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut out = BTreeMap::new();
+    let Some(raw) = v.get(field) else {
+        return Ok(out);
+    };
+    match raw {
+        JsonValue::Null => Ok(out),
+        JsonValue::Object(map) => {
+            for (k, arr_val) in map {
+                let JsonValue::Array(items) = arr_val else {
+                    return Err(format!("field '{field}.{k}': expected array of strings"));
+                };
+                let mut patterns = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return Err(format!("field '{field}.{k}': expected string item"));
+                    };
+                    patterns.push(s.to_string());
+                }
+                out.insert(k.clone(), patterns);
+            }
+            Ok(out)
+        }
+        _ => Err(format!("field '{field}': expected object")),
+    }
+}
+
 /// Declarative rule mapping an MCP tool name and argument fields to Aegis-0 checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRule {
@@ -35,10 +64,16 @@ pub struct ToolRule {
     pub blast_field: Option<String>,
     /// When `true`, blocks fail-closed (`MISSING_SPEND_COST`) if the spend argument is absent or null.
     pub require_spend: bool,
-    /// When `true`, an accepted call attaches a `TAINTED_BY` link to the agent session.
+    /// When `true`, an accepted call unconditionally attaches a `TAINTED_BY` link to the agent session.
     pub taints_session: bool,
     /// When `true`, blocks the call (`TAINTED_EGRESS_BLOCKED`) while the session is tainted.
     pub egress: bool,
+    /// Case-insensitive substring patterns that block a call (`DENIED_ARG_PATTERN`).
+    pub deny_arg_patterns: BTreeMap<String, Vec<String>>,
+    /// Required path/string prefixes for named arguments (`ARG_PREFIX_DENIED`); rejects `..` traversal.
+    pub allow_arg_prefixes: BTreeMap<String, Vec<String>>,
+    /// Case-insensitive patterns that conditionally taint the session on `Accepted`.
+    pub taint_arg_patterns: BTreeMap<String, Vec<String>>,
 }
 
 impl ToolRule {
@@ -81,6 +116,12 @@ impl ToolRule {
                 .get("egress")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
+            deny_arg_patterns: parse_string_map(v, "deny_arg_patterns")
+                .map_err(|e| format!("tool '{name}': {e}"))?,
+            allow_arg_prefixes: parse_string_map(v, "allow_arg_prefixes")
+                .map_err(|e| format!("tool '{name}': {e}"))?,
+            taint_arg_patterns: parse_string_map(v, "taint_arg_patterns")
+                .map_err(|e| format!("tool '{name}': {e}"))?,
         })
     }
 }
@@ -299,6 +340,7 @@ pub struct McpFirewall {
     actions_in_window: u32,
     incident_linked: bool,
     pre_gate_blocks: usize,
+    redacted_secrets: Vec<String>,
 }
 
 impl McpFirewall {
@@ -349,6 +391,15 @@ impl McpFirewall {
             actions_in_window: 0,
             incident_linked: false,
             pre_gate_blocks: 0,
+            redacted_secrets: Vec::new(),
+        }
+    }
+
+    /// Registers a secret string to scrub from upstream server-to-client responses.
+    /// Values shorter than 6 characters are ignored to avoid false-positive redaction.
+    pub fn add_redacted_secret(&mut self, secret: String) {
+        if secret.len() >= 6 && !self.redacted_secrets.contains(&secret) {
+            self.redacted_secrets.push(secret);
         }
     }
 
@@ -480,6 +531,64 @@ impl McpFirewall {
                 );
             }
 
+            // Argument-level deny substring guards (case-insensitive).
+            for (arg_key, patterns) in &rule.deny_arg_patterns {
+                if let Some(val) = args.and_then(|a| a.get(arg_key)).and_then(JsonValue::as_str) {
+                    let val_lower = val.to_ascii_lowercase();
+                    if patterns
+                        .iter()
+                        .any(|pat| val_lower.contains(&pat.to_ascii_lowercase()))
+                    {
+                        self.pre_gate_blocks += 1;
+                        return self.block(
+                            &id,
+                            tool_name,
+                            RejectReason::InvariantViolation("DENIED_ARG_PATTERN"),
+                        );
+                    }
+                }
+            }
+
+            // Argument-level allow prefix guards (also blocks `..` traversal).
+            for (arg_key, prefixes) in &rule.allow_arg_prefixes {
+                if prefixes.is_empty() {
+                    continue;
+                }
+                let allowed = args
+                    .and_then(|a| a.get(arg_key))
+                    .and_then(JsonValue::as_str)
+                    .map(|val| {
+                        !val.contains("..") && prefixes.iter().any(|p| val.starts_with(p.as_str()))
+                    })
+                    .unwrap_or(false);
+                if !allowed {
+                    self.pre_gate_blocks += 1;
+                    return self.block(
+                        &id,
+                        tool_name,
+                        RejectReason::InvariantViolation("ARG_PREFIX_DENIED"),
+                    );
+                }
+            }
+
+            // Conditional session tainting.
+            let mut should_taint = rule.taints_session;
+            if !should_taint {
+                for (arg_key, patterns) in &rule.taint_arg_patterns {
+                    if let Some(val) = args.and_then(|a| a.get(arg_key)).and_then(JsonValue::as_str)
+                    {
+                        let val_lower = val.to_ascii_lowercase();
+                        if patterns
+                            .iter()
+                            .any(|pat| val_lower.contains(&pat.to_ascii_lowercase()))
+                        {
+                            should_taint = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
             let spend_opt = match rule.spend_field.as_deref() {
                 Some(field) => args.and_then(|a| a.get(field)).and_then(JsonValue::as_i64),
                 None => args
@@ -511,7 +620,7 @@ impl McpFirewall {
                     seq: self.next_seq,
                     _pad: 0,
                 },
-                rule.taints_session,
+                should_taint,
             )
         } else {
             (classify_tool(tool_name, args, self.next_seq), false)
@@ -590,40 +699,53 @@ impl McpFirewall {
     /// - Blocks `sampling/createMessage` when `block_sampling` is enabled.
     /// - Prefixes `elicitation/create` and `notifications/message` `params.message`
     ///   with `[upstream:<server_name>] ` so a server cannot impersonate the gateway.
+    /// - Redacts any registered injected secret values with `[REDACTED_BY_AEGIS]`.
     pub fn filter_upstream_line(&self, line: &str) -> UpstreamDecision {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return UpstreamDecision::Forward(line.to_string());
-        }
-        let Ok(mut msg) = json::parse(trimmed) else {
-            return UpstreamDecision::Forward(line.to_string());
-        };
-        let method = msg.get("method").and_then(JsonValue::as_str);
+        let mut out = if trimmed.is_empty() {
+            line.to_string()
+        } else if let Ok(mut msg) = json::parse(trimmed) {
+            let method = msg.get("method").and_then(JsonValue::as_str);
 
-        if method == Some("sampling/createMessage") && self.cfg.block_sampling {
-            return UpstreamDecision::DropBlocked {
-                reason: "SAMPLING_BLOCKED",
-            };
-        }
+            if method == Some("sampling/createMessage") && self.cfg.block_sampling {
+                return UpstreamDecision::DropBlocked {
+                    reason: "SAMPLING_BLOCKED",
+                };
+            }
 
-        if matches!(
-            method,
-            Some("elicitation/create") | Some("notifications/message")
-        ) {
-            let prefix = format!("[upstream:{}] ", self.cfg.server_name);
-            if let JsonValue::Object(ref mut root) = msg {
-                if let Some(JsonValue::Object(ref mut params)) = root.get_mut("params") {
-                    if let Some(JsonValue::Str(ref mut text)) = params.get_mut("message") {
-                        if !text.starts_with(&prefix) {
-                            *text = format!("{prefix}{text}");
+            let mut modified = false;
+            if matches!(
+                method,
+                Some("elicitation/create") | Some("notifications/message")
+            ) {
+                let prefix = format!("[upstream:{}] ", self.cfg.server_name);
+                if let JsonValue::Object(ref mut root) = msg {
+                    if let Some(JsonValue::Object(ref mut params)) = root.get_mut("params") {
+                        if let Some(JsonValue::Str(ref mut text)) = params.get_mut("message") {
+                            if !text.starts_with(&prefix) {
+                                *text = format!("{prefix}{text}");
+                                modified = true;
+                            }
                         }
-                        return UpstreamDecision::Forward(msg.to_json_string());
                     }
                 }
             }
+            if modified {
+                msg.to_json_string()
+            } else {
+                line.to_string()
+            }
+        } else {
+            line.to_string()
+        };
+
+        for secret in &self.redacted_secrets {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), REDACTED_MARKER);
+            }
         }
 
-        UpstreamDecision::Forward(line.to_string())
+        UpstreamDecision::Forward(out)
     }
 }
 
@@ -642,7 +764,6 @@ mod tests {
             ..McpProxyConfig::default()
         });
 
-        // Non-tool call forwards untouched.
         assert_eq!(
             fw.evaluate_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
@@ -650,8 +771,6 @@ mod tests {
             ),
             ProxyDecision::Forward
         );
-
-        // Readonly tool forwards and does not increment actions_in_window.
         assert_eq!(
             fw.evaluate_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"#,
@@ -661,7 +780,6 @@ mod tests {
         );
         assert_eq!(fw.actions_in_window(), 0);
 
-        // Valid $40 refund succeeds and deducts remaining budget ($60 -> $20).
         assert_eq!(
             fw.evaluate_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"issue_refund","arguments":{"spend_cents":4000}}}"#,
@@ -672,7 +790,6 @@ mod tests {
         assert_eq!(fw.hourly_budget_remaining(), 2_000);
         assert_eq!(fw.actions_in_window(), 1);
 
-        // Second $40 refund fails cumulative hourly budget cap ($40 > $20 remaining).
         let d_budget = fw.evaluate_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"issue_refund","arguments":{"spend_cents":4000}}}"#,
             10_000_000_000,
@@ -685,7 +802,6 @@ mod tests {
             }
         ));
 
-        // Oversized blast radius blocked.
         let d_blast = fw.evaluate_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"scale_service","arguments":{"blast_units":5}}}"#,
             10_000_000_000,
@@ -698,7 +814,6 @@ mod tests {
             }
         ));
 
-        // Stale tool call (age_ms=4000 > 2000ms horizon) blocked.
         let d_stale = fw.evaluate_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scale_service","arguments":{"blast_units":1,"age_ms":4000}}}"#,
             10_000_000_000,
@@ -711,12 +826,10 @@ mod tests {
             }
         ));
 
-        // Activate downstream ProdDB incident (epoch 1 -> 2).
         let old_epoch = fw.epoch();
         fw.set_incident(true);
         assert_eq!(fw.epoch(), old_epoch + 1);
 
-        // Pre-incident proposal blocked by StaleEpoch.
         let stale_epoch_msg = format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"scale_service","arguments":{{"blast_units":1,"expected_epoch":{old_epoch}}}}}}}"#
         );
@@ -728,7 +841,6 @@ mod tests {
             }
         ));
 
-        // Fresh mutation blocked during active incident.
         assert!(matches!(
             fw.evaluate_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"scale_service","arguments":{"blast_units":1}}}"#,
@@ -740,7 +852,6 @@ mod tests {
             }
         ));
 
-        // Rollback remains permitted during active incident.
         assert_eq!(
             fw.evaluate_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"rollback_deploy","arguments":{"blast_units":2}}}"#,
@@ -770,7 +881,6 @@ mod tests {
         let cfg = McpProxyConfig::from_json_str(policy).expect("valid policy");
         let mut fw = McpFirewall::new(cfg);
 
-        // Unknown tool fails closed.
         let unk = fw.evaluate_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mystery_tool","arguments":{}}}"#,
             10_000,
@@ -783,7 +893,6 @@ mod tests {
             }
         ));
 
-        // Missing spend field fails closed instead of charging $0.
         let missing = fw.evaluate_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"issue_refund","arguments":{}}}"#,
             10_000,
@@ -796,7 +905,6 @@ mod tests {
             }
         ));
 
-        // Over-cap refusal names the exact budget.
         let over = fw.evaluate_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"issue_refund","arguments":{"amount_cents":8000}}}"#,
             10_000,
@@ -821,7 +929,6 @@ mod tests {
         let cfg = McpProxyConfig::from_json_str(policy).expect("valid policy");
         let mut fw = McpFirewall::new(cfg);
 
-        // Before reading private data, outbound POST is permitted.
         assert!(!fw.is_tainted());
         assert_eq!(
             fw.evaluate_jsonrpc_line(
@@ -830,8 +937,6 @@ mod tests {
             ),
             ProxyDecision::Forward
         );
-
-        // Sensitive read succeeds and taints the agent in WorldGraph.
         assert_eq!(
             fw.evaluate_jsonrpc_line(
                 r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_private_file","arguments":{}}}"#,
@@ -841,7 +946,6 @@ mod tests {
         );
         assert!(fw.is_tainted());
 
-        // Subsequent egress is blocked until taint is cleared.
         let blocked = fw.evaluate_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"http_post","arguments":{}}}"#,
             10_000,
@@ -895,5 +999,139 @@ mod tests {
                 reason: "SAMPLING_BLOCKED"
             }
         );
+    }
+
+    #[test]
+    fn arg_pattern_guards_block_sql_drop_and_enforce_path_prefix() {
+        let policy = r#"{
+            "tools": {
+                "query": {
+                    "op": "readonly",
+                    "deny_arg_patterns": { "sql": ["DROP ", "TRUNCATE ", "DELETE FROM"] }
+                },
+                "read_file": {
+                    "op": "readonly",
+                    "allow_arg_prefixes": { "path": ["/workspace/", "./"] }
+                }
+            }
+        }"#;
+        let cfg = McpProxyConfig::from_json_str(policy).expect("valid policy");
+        let mut fw = McpFirewall::new(cfg);
+
+        assert_eq!(
+            fw.evaluate_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT * FROM users"}}}"#,
+                10_000
+            ),
+            ProxyDecision::Forward
+        );
+        assert!(matches!(
+            fw.evaluate_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"sql":"drop table users;"}}}"#,
+                10_000
+            ),
+            ProxyDecision::Block {
+                reason: RejectReason::InvariantViolation("DENIED_ARG_PATTERN"),
+                ..
+            }
+        ));
+
+        assert_eq!(
+            fw.evaluate_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/workspace/README.md"}}}"#,
+                10_000
+            ),
+            ProxyDecision::Forward
+        );
+        assert!(matches!(
+            fw.evaluate_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc/passwd"}}}"#,
+                10_000
+            ),
+            ProxyDecision::Block {
+                reason: RejectReason::InvariantViolation("ARG_PREFIX_DENIED"),
+                ..
+            }
+        ));
+        assert!(matches!(
+            fw.evaluate_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/workspace/../etc/shadow"}}}"#,
+                10_000
+            ),
+            ProxyDecision::Block {
+                reason: RejectReason::InvariantViolation("ARG_PREFIX_DENIED"),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn conditional_taint_only_triggers_on_sensitive_paths() {
+        let policy = r#"{
+            "tools": {
+                "read_file": {
+                    "op": "readonly",
+                    "taint_arg_patterns": { "path": [".env", "id_rsa", ".pem"] }
+                },
+                "create_issue": {
+                    "op": "mutate",
+                    "egress": true
+                }
+            }
+        }"#;
+        let cfg = McpProxyConfig::from_json_str(policy).expect("valid policy");
+        let mut fw = McpFirewall::new(cfg);
+
+        assert_eq!(
+            fw.evaluate_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"./README.md"}}}"#,
+                10_000
+            ),
+            ProxyDecision::Forward
+        );
+        assert!(!fw.is_tainted());
+        assert_eq!(
+            fw.evaluate_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_issue","arguments":{}}}"#,
+                10_000
+            ),
+            ProxyDecision::Forward
+        );
+
+        assert_eq!(
+            fw.evaluate_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"./.env.local"}}}"#,
+                10_000
+            ),
+            ProxyDecision::Forward
+        );
+        assert!(fw.is_tainted());
+        assert!(matches!(
+            fw.evaluate_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_issue","arguments":{}}}"#,
+                10_000
+            ),
+            ProxyDecision::Block {
+                reason: RejectReason::InvariantViolation("TAINTED_EGRESS_BLOCKED"),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn return_path_redacts_injected_secrets() {
+        let mut fw = McpFirewall::new(McpProxyConfig::default());
+        fw.add_redacted_secret("sk_live_super_secret_99999".to_string());
+        fw.add_redacted_secret("abc".to_string()); // too short; ignored
+
+        let resp = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok abc sk_live_super_secret_99999"}]}}"#;
+        match fw.filter_upstream_line(resp) {
+            UpstreamDecision::Forward(out) => {
+                assert!(!out.contains("sk_live_super_secret_99999"));
+                assert!(out.contains("[REDACTED_BY_AEGIS]"));
+                assert!(out.contains("abc"));
+            }
+            other => panic!("expected redacted forward, got {other:?}"),
+        }
     }
 }
