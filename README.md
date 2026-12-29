@@ -1,0 +1,76 @@
+# Aegis-0
+
+**A `#![no_std]` deterministic safety kernel for AI-controlled systems: isolated trust domains, wait-free shared memory, and Control Barrier Function (CBF) gating.**
+
+Aegis-0 separates untrusted intelligence (`PD-AI`), raw I/O (`PD-IO`), sparse event-driven reflexes (`PD-Reflex`), and safety-critical actuation (`PD-Crit`) across isolated domains connected by lock-free shared memory. Every AI proposal is forced through a compile-time-enforced temporal firewall (`Tag`, `horizon_ns`, `expected_epoch`) and integer-only safety policy before reaching an actuator — ensuring stale, frozen (`SIGSTOP`), crashed (`SIGKILL`), flooded, or hallucinating models can never breach hard physical or risk limits.
+
+## Architecture
+
+```text
+  [External Sensors / UDP]
+             │
+             ▼
+         ┌───────┐   ShmRingLayout    ┌───────────┐   ShmRingLayout    ┌───────┐
+         │ PD-IO │ ─────────────────▶ │ PD-Reflex │ ─────────────────▶ │ PD-AI │
+         └───────┘                    │ (LIF SNN) │                    │ (MLP) │
+                                      └─────┬─────┘                    └───┬───┘
+                                            │ ShmMailboxLayout             │ ShmMailboxLayout
+                                            │ (Untrusted<P>)               │ (Untrusted<P>)
+                                            ▼                              ▼
+                                      ┌──────────────────────────────────────────┐
+                                      │    FirewallGate (Tag + Horizon + Epoch)  │
+                                      │    + Integer SafetyPolicy (CBF / Risk)   │
+                                      └────────────────────┬─────────────────────┘
+                                                           │ Validated<C> / ActuatorCmd<C>
+                                                           ▼
+                                                     ┌───────────┐
+                                                     │  PD-Crit  │ ──▶ ActuatorSink
+                                                     └───────────┘
+```
+
+## Workspace Layout
+
+- **[`crates/aegis-core/`](crates/aegis-core/)** — Standalone `#![no_std]` Rust kernel with **zero external crate dependencies** and integer-only deterministic safety math:
+  - `lib.rs` (`firewall`): superdense `Tag(time_ns, microstep)`, 64-byte cache-aligned `EventSlabHeader`, private-token `Untrusted<P> -> Validated<C>` boundary, and `evaluate_tick()`.
+  - `slab.rs`: const-generic single-writer `RingSlab` + latest-wins `AnytimeMailbox`.
+  - `sim.rs`: virtual-time fault-injection scheduler (`StallProducer`, `ClockSkewAhead`, `StaleLag`, `StaleEpoch`, `Corrupt`, `DuplicateBurst`) + bit-identical replay verifier.
+  - `wiring.rs`: sealed trust-domain types (`PdCrit`, `PdReflex`, `PdAi`, `PdIo`), `FirewallGate`, `ActuatorSink`, and `aegis_topology!` compile-time rejection of direct `PD-AI -> PD-Crit` wiring.
+  - `shm.rs`: cross-process lock-free `ShmRingLayout` (`DropNewest`), wait-free triple-buffer `ShmMailboxLayout` (immune to seqlock deadlock under `SIGSTOP`), `SIGKILL` free-slot recovery, and fail-closed `CorruptedIndex` handling.
+  - `cbf.rs`: integer-only 1D braking-distance Control Barrier Function (`CbfPolicy`) with smooth physical deceleration fallback.
+  - `reflex.rs`: integer Leaky Integrate-and-Fire (`LifReflexDetector`) sparse change detector + fixed-point 4→8→1 ReLU `TinyAiPolicy`.
+  - `trading.rs`: integer `TradingRiskPolicy` + `MarketReflexDetector` (drop-in financial risk firewall for spot/perps).
+- **[`crates/aegis-linux-shm/`](crates/aegis-linux-shm/)** — Zero-dependency 64-bit Linux multi-process runtime over `/dev/shm/` (`mmap(MAP_SHARED)` + `SCHED_FIFO` + `mlockall`) with adversarial integration tests (`sigstop`, `cbf`, `burst`, `corrupt`, `sigkill`, `bench`, `pipeline`, `trade-paper`).
+- **[`docs/aegis-0-spec.md`](docs/aegis-0-spec.md)** — Active architecture specification and verified milestone log.
+
+## Quickstart
+
+Run the `#![no_std]` core unit tests and compile-fail topology doc-tests (32 unit + 7 doc tests):
+
+```bash
+cargo test --manifest-path crates/aegis-core/Cargo.toml
+```
+
+Run the 64-bit Linux multi-process adversarial & pipeline test suite (9 integration tests):
+
+```bash
+cargo test --manifest-path crates/aegis-linux-shm/Cargo.toml -- --nocapture
+```
+
+Run the 4-process real UDP → `PD-IO` → `PD-Reflex` → `PD-AI` → `PD-Crit` pipeline:
+
+```bash
+cargo run --release --manifest-path crates/aegis-linux-shm/Cargo.toml -- --mode pipeline
+```
+
+Run the 1 kHz real-time benchmark (10,000 ticks, 8 CFS contention threads):
+
+```bash
+cargo build --release --manifest-path crates/aegis-linux-shm/Cargo.toml
+sudo ./crates/aegis-linux-shm/target/release/aegis-linux-shm --mode bench --ticks 10000 --period-us 1000 --load-threads 8 --rt
+```
+
+## Measured Baseline (Linux 7.4 `PREEMPT_DYNAMIC`, `SCHED_FIFO(50)+mlockall`, 1 kHz, 8 load threads)
+
+- **`PD-Crit` evaluation latency (`10,000/10,000` Accepted):** `p50 = 331 ns`, `p99 = 1.18 µs`, `p99.9 = 2.28 µs`, `max = 6.98 µs`
+- **Timer wake jitter:** `p50 = 4.3 µs`, `p99.9 = 31.1 µs` (with 1 OS tail spike at `1.82 ms`, empirically motivating `PREEMPT_RT` / bare-metal MCU / `seL4` for hard-RT deployment)
+- **Adversarial resilience:** 0 missed deadlines under `>2M` back-to-back SHM writes, safe smooth braking under `SIGSTOP`, zero-restart slot recovery + epoch fencing under `SIGKILL`, and fail-closed `CorruptedIndex` handling.
