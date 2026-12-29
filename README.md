@@ -39,6 +39,9 @@ Aegis-0 separates untrusted intelligence (`PD-AI`), raw I/O (`PD-IO`), sparse ev
   - `cbf.rs`: integer-only 1D braking-distance Control Barrier Function (`CbfPolicy`) with smooth physical deceleration fallback.
   - `reflex.rs`: integer Leaky Integrate-and-Fire (`LifReflexDetector`) sparse change detector + fixed-point 4→8→1 ReLU `TinyAiPolicy`.
   - `trading.rs`: integer `TradingRiskPolicy` + `MarketReflexDetector` (drop-in financial risk firewall for spot/perps).
+- **[`crates/aegis-ontology/`](crates/aegis-ontology/)** — Zero-dependency semantic world graph & reusable Domain Cartridge runtime built on `aegis-core`:
+  - `lib.rs`: typed `Object`, `Link`, `PropValue`, versioned `WorldGraph` (auto-bumping `epoch` + multi-hop `bfs_reachable`), `EnvelopeCompiler` trait, `ActionProposal`, `AuditEntry`, and `OntologyRuntime`.
+  - `cartridges.rs`: three reference cartridges — `RoboticsZoneCartridge` (tightens `CbfState` speed/margin envelopes when a `Human` enters an occupied or adjacent `Zone`), `AgentBlastCartridge` (spend caps, blast-radius limits, and transitive `Service -> DEPENDS_ON -> ProdDB` incident locks), and `PortfolioRiskCartridge` (asset-agnostic `Account`/`Venue`/`Instrument`/`Counterparty` concentration risk and epoch fencing).
 - **[`crates/aegis-linux-shm/`](crates/aegis-linux-shm/)** — Zero-dependency 64-bit Linux multi-process runtime over `/dev/shm/` (`mmap(MAP_SHARED)` + `SCHED_FIFO` + `mlockall`) with adversarial integration tests (`sigstop`, `cbf`, `burst`, `corrupt`, `sigkill`, `bench`, `pipeline`, `trade-paper`).
 - **[`docs/aegis-0-spec.md`](docs/aegis-0-spec.md)** — Active architecture specification and verified milestone log.
 
@@ -48,6 +51,12 @@ Run the `#![no_std]` core unit tests and compile-fail topology doc-tests (32 uni
 
 ```bash
 cargo test --manifest-path crates/aegis-core/Cargo.toml
+```
+
+Run the `aegis-ontology` world-graph & cartridge tests (4 unit tests):
+
+```bash
+cargo test --manifest-path crates/aegis-ontology/Cargo.toml
 ```
 
 Run the 64-bit Linux multi-process adversarial & pipeline test suite (9 integration tests):
