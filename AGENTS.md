@@ -1,18 +1,21 @@
-# Superpower OS Workspace (`superpower-os`)
+# Aegis-0 Repository Guide (`AGENTS.md`)
 
-## Layout & Ownership
-- `docs/aegis-0-spec.md`: Active architecture spec (mirrored to `AI-Bridge/02-active-specs/`).
-- `docs/cards/`: Decomposed hero cards and verified research notes.
-- `crates/aegis-core/`: Standalone `#![no_std]` Rust kernel prototype. Keep zero external crate dependencies until a specific module requires them.
+## Workspace Layout
+- `crates/aegis-core/`: Standalone `#![no_std]` deterministic safety kernel. Must remain zero-dependency (no external crates) and integer-only inside safety policies (`cbf.rs`, `reflex.rs`, `trading.rs`).
+- `crates/aegis-ontology/`: Semantic world-graph runtime (`WorldGraph`, `EnvelopeCompiler`, `OntologyRuntime`) and reference Domain Cartridges (`RoboticsZoneCartridge`, `AgentBlastCartridge`, `PortfolioRiskCartridge`). Depends only on `aegis-core`.
+- `crates/aegis-linux-shm/`: Dependency-free 64-bit Linux multi-process runtime over `/dev/shm/` (`mmap(MAP_SHARED)`, `SCHED_FIFO`, `mlockall`) and adversarial integration tests (`sigstop`, `cbf`, `burst`, `corrupt`, `sigkill`, `bench`, `pipeline`, `trade-paper`).
+- `docs/aegis-0-spec.md`: Active architecture specification and verified milestone log.
 
-## Google Drive Bridge (`AI-Bridge`)
-- `AI-Bridge/01-research-drops/`: Read new dated `.md` cards dropped from Gemini; do not overwrite existing drops.
-- `AI-Bridge/02-active-specs/`: `agy` owns revisions to working `.md` specs here.
-- `AI-Bridge/03-skills-backup/`: Raw `.md` backup mirror of `SKILL.md` files (do not edit/save these in Google Docs UI).
-- Creating `.md` via Drive MCP `create_file`: ALWAYS pass `textContent`, `contentMimeType: "text/markdown"`, and `disableConversionToGoogleType: true` so Drive does not convert uploads into Google Docs.
-- Updating existing `.md`: fetch metadata first, then call `upload_file_revision` with `textContent` and `contentMimeType: "text/markdown"` (pass its returned ETag if available; never fabricate one). Do not call `update_file` expecting content edits.
+## Architectural Invariants (Do Not Break)
+- **Trust-domain separation:** Never allow `PD-AI` or `PD-IO` to bypass `FirewallGate` or mint `Validated<C>` / `ActuatorCmd<C>` directly. Keep compile-fail doc-tests in `crates/aegis-core/src/wiring.rs` passing.
+- **No blocking in `PD-Crit`:** `PD-Crit` must never block waiting on `PD-AI` or `PD-IO`. Always fail closed to `SafetyPolicy::fallback()` on `ClockInversion`, `ExpiredHorizon`, `StaleEpoch`, `InvariantViolation`, or `ShmError::CorruptedIndex`.
+- **ABI & POD discipline:** Any type crossing shared memory must be `#[repr(C)]`, zero-padding, all-bit-patterns-valid (`ShmPod`), and verified with a compile-time `size_of` assertion.
+- **Keep `aegis-core` `#![no_std]` & zero-dep:** Do not add `std` or external crate dependencies to `crates/aegis-core/`.
 
-## Engineering & Verification Rules
-- Run `cargo test` in `crates/aegis-core/` after every code change.
-- Treat claims inside dropped `01-research-drops/` notes as unverified hypotheses until checked against primary sources, benchmarks, or local tests.
-- Never silently weaken a `Gate 1`–`Gate 5` failure ceiling or hard-code unverified benchmark numbers.
+## Verification Commands
+Run after every code change and confirm **0 compiler warnings**:
+```bash
+cargo test --manifest-path crates/aegis-core/Cargo.toml
+cargo test --manifest-path crates/aegis-ontology/Cargo.toml
+cargo test --manifest-path crates/aegis-linux-shm/Cargo.toml
+```
