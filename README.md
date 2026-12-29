@@ -44,8 +44,8 @@ Aegis-0 separates untrusted intelligence (`PD-AI`), raw I/O (`PD-IO`), sparse ev
   - `cartridges.rs`: three reference cartridges — `RoboticsZoneCartridge` (tightens `CbfState` speed/margin envelopes when a `Human` enters an occupied or adjacent `Zone`), `AgentBlastCartridge` (spend caps, blast-radius limits, and transitive `Service -> DEPENDS_ON -> ProdDB` incident locks), and `PortfolioRiskCartridge` (asset-agnostic `Account`/`Venue`/`Instrument`/`Counterparty` concentration risk and epoch fencing).
 - **[`crates/aegis-bridge/`](crates/aegis-bridge/)** — Zero-dependency drop-in **`aegis-mcp`** JSON-RPC 2.0 stdio security proxy backed by `aegis-ontology` (`AgentBlastCartridge`) and `aegis-core`:
   - `src/json.rs`: minimal dependency-free JSON parser/serializer.
-  - `src/lib.rs`: `McpFirewall`, `classify_tool`, spend/blast-radius/incident/epoch enforcement, and MCP `isError` block responses.
-  - `src/main.rs`: `aegis-mcp` binary wrapping any upstream stdio MCP server (`-- <cmd> [args...]`), with `--demo-upstream` and live `--control-udp <addr>` (`INCIDENT ON/OFF`, `EPOCH`, `BUDGET <cents>`).
+  - `src/lib.rs`: `McpFirewall`, declarative JSON policy loader (`McpProxyConfig::from_json_str` with `ToolRule`), fail-closed unknown-tool and missing-cost checks (`UNKNOWN_TOOL_DENIED`, `MISSING_SPEND_COST`), named budget attribution on `EXCEEDS_SPEND_CAP`, ontology-backed cross-call taint/exfiltration blocking (`TAINTED_BY` -> `TAINTED_EGRESS_BLOCKED`), and return-path filtering (blocks `sampling/createMessage`, attributes `elicitation/create` / `notifications/message` with `[upstream:<server_name>] `).
+  - `src/main.rs`: `aegis-mcp` binary wrapping any upstream stdio MCP server (`-- <cmd> [args...]`), with `--policy <path>`, `--server-name`, `--budget-name`, `--fail-closed`, `--demo-upstream`, and live `--control-udp <addr>` (`INCIDENT ON/OFF`, `TAINT CLEAR/SET`, `EPOCH`, `BUDGET <cents>`).
 - **[`crates/aegis-linux-shm/`](crates/aegis-linux-shm/)** — Zero-dependency 64-bit Linux multi-process runtime over `/dev/shm/` (`mmap(MAP_SHARED)` + `SCHED_FIFO` + `mlockall`) with adversarial integration tests (`sigstop`, `cbf`, `burst`, `corrupt`, `sigkill`, `bench`, `pipeline`, `trade-paper`).
 - **[`docs/aegis-0-spec.md`](docs/aegis-0-spec.md)** — Active architecture specification and verified milestone log.
 
@@ -63,7 +63,7 @@ Run the `aegis-ontology` world-graph & cartridge tests (4 unit tests):
 cargo test --manifest-path crates/aegis-ontology/Cargo.toml
 ```
 
-Run the `aegis-bridge` (`aegis-mcp`) proxy tests (3 unit + 1 end-to-end integration test):
+Run the `aegis-bridge` (`aegis-mcp`) proxy tests (6 unit + 2 end-to-end integration tests):
 
 ```bash
 cargo test --manifest-path crates/aegis-bridge/Cargo.toml
