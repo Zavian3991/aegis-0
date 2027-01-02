@@ -1,0 +1,14 @@
+[package]
+name = "aegis-hud"
+version = "0.1.0"
+edition = "2021"
+description = "Liquid Desktop HUD & Upgrade Overlay backed by the Aegis-0 deterministic safety spine"
+
+[[bin]]
+name = "aegis-hud"
+path = "src/main.rs"
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+aegis-ontology = { path = "../aegis-ontology" }
+aegis-bridge = { path = "../aegis-bridge" }
